@@ -12,7 +12,7 @@ We have video tutorials for [Windows](https://youtu.be/BnNTYTSvVBc), and [Androi
 
 - 📺 Stream Live TV channels from JioTV, Zee5, and JioHotstar seamlessly in one unified channel guide (preferring JioTV on overlapping channels; Zee5 live streams use Zee5's Android API and JioHotstar streams use JioHotstar's web playback API).
 - 🏷️ Clear provider subscription badges (`JioTV Subscription`, `Zee5 Subscription`, and `JioHotstar Subscription`) with optional filtering.
-- 🎬 M3U playlist support for IPTV.
+- 🎬 M3U playlist support for IPTV, with seven-day catch-up on eligible channels whether DRM is enabled or disabled.
 - 🌐 Web interface for watching Live TV.
 - 📅 EPG (Electronic Program Guide) support in compressed GZipped XML or JSON format (including Now Playing EPG for Zee5 channels).
 - 🎥 Quality selection (Low, Medium, High) supported.
