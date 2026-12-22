@@ -345,4 +345,98 @@ describe('Play Page Functions', () => {
       delete window.showPlayerErrorOverlay;
     }
   });
+
+  test('player_hls falls back to hls.js software AES-128 when Web Crypto is unavailable', () => {
+    const path = require('node:path');
+    const playerHlsHtml = readFileSync(path.join(__dirname, '..', 'views', 'player_hls.html'), 'utf8');
+    const scriptMatch = playerHlsHtml.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/body>/);
+    expect(scriptMatch).not.toBeNull();
+
+    document.head.innerHTML = '';
+    document.body.innerHTML = `
+      <div id="container" data-shaka-player-container>
+        <video data-shaka-player id="jiotv_go_player"></video>
+        <button id="unmute-btn" class="hidden"></button>
+      </div>
+      <div id="player-error-overlay" style="display:none">
+        <h3 id="player-error-title"></h3>
+        <p id="player-error-message"></p>
+      </div>
+    `;
+
+    const videoEl = document.getElementById('jiotv_go_player');
+    videoEl.play = jest.fn().mockResolvedValue();
+    const containerEl = document.getElementById('container');
+    const uiConfigure = jest.fn();
+    videoEl.ui = { configure: uiConfigure, getControls: jest.fn() };
+
+    const handlers = {};
+    const hlsInstance = {
+      attachMedia: jest.fn(),
+      loadSource: jest.fn(),
+      on: jest.fn((evt, cb) => { handlers[evt] = cb; }),
+      destroy: jest.fn(),
+      startLoad: jest.fn(),
+      recoverMediaError: jest.fn(),
+    };
+    const MockHls = jest.fn(() => hlsInstance);
+    MockHls.isSupported = jest.fn(() => true);
+    MockHls.Events = {
+      MEDIA_ATTACHED: 'mediaAttached',
+      MANIFEST_PARSED: 'manifestParsed',
+      ERROR: 'error',
+    };
+    MockHls.ErrorTypes = {
+      NETWORK_ERROR: 'networkError',
+      MEDIA_ERROR: 'mediaError',
+    };
+
+    const prevCrypto = Object.getOwnPropertyDescriptor(window, 'crypto');
+    Object.defineProperty(window, 'crypto', { value: undefined, configurable: true });
+    const prevHls = window.Hls;
+    delete window.Hls;
+
+    try {
+      const renderedScript = scriptMatch[1]
+        .replace('"{{ .play_url }}"', '"/live/auto/598.m3u8"')
+        .replace('{{if .is_catchup}}true{{else}}false{{end}}', 'false')
+        .replace('{{if .autoplay_fallback}}true{{else}}false{{end}}', 'true');
+
+      new Function(renderedScript)();
+
+      expect(videoEl.hasAttribute('data-shaka-player')).toBe(false);
+      expect(containerEl.hasAttribute('data-shaka-player-container')).toBe(false);
+      expect(videoEl.controls).toBe(true);
+
+      const fallbackScript = document.head.querySelector('script[src="/static/external/hls.min.js"]');
+      expect(fallbackScript).not.toBeNull();
+
+      document.dispatchEvent(new Event('shaka-ui-loaded'));
+      expect(uiConfigure).not.toHaveBeenCalled();
+
+      window.Hls = MockHls;
+      fallbackScript.onload();
+
+      expect(MockHls).toHaveBeenCalledWith(expect.objectContaining({ enableSoftwareAES: true }));
+      expect(hlsInstance.attachMedia).toHaveBeenCalledWith(videoEl);
+      handlers.mediaAttached();
+      expect(hlsInstance.loadSource).toHaveBeenCalledWith('/live/auto/598.m3u8');
+      handlers.manifestParsed();
+      expect(videoEl.play).toHaveBeenCalled();
+    } finally {
+      if (prevCrypto) {
+        Object.defineProperty(window, 'crypto', prevCrypto);
+      } else {
+        delete window.crypto;
+      }
+      if (prevHls) {
+        window.Hls = prevHls;
+      } else {
+        delete window.Hls;
+      }
+      delete window.hls;
+      delete window.handleZee5ForbiddenError;
+      delete window.showPlayerErrorOverlay;
+    }
+  });
 });

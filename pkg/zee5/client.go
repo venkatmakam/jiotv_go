@@ -1,16 +1,21 @@
 package zee5
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jiotv-go/jiotv_go/v3/internal/config"
 	"github.com/jiotv-go/jiotv_go/v3/internal/constants/headers"
 	"github.com/jiotv-go/jiotv_go/v3/internal/constants/urls"
 	"github.com/jiotv-go/jiotv_go/v3/pkg/store"
@@ -33,7 +38,9 @@ const (
 	platformTokenRefreshWindow = 5 * time.Minute
 	accessTokenRefreshWindow   = 30 * time.Minute
 	channelsCacheTTL           = 15 * time.Minute
+	channelsRetryBackoff       = 2 * time.Minute
 	subscriptionCacheTTL       = 10 * time.Minute
+	zee5RequestTimeout         = 15 * time.Second
 )
 
 var (
@@ -118,8 +125,10 @@ type platformTokenSlot struct {
 type Client struct {
 	Endpoints Endpoints
 
-	httpMu     sync.Mutex
-	httpClient *fasthttp.Client
+	httpMu        sync.Mutex
+	httpClient    *fasthttp.Client
+	stdHTTPClient *http.Client
+	stdHTTPProxy  string
 
 	deviceMu sync.Mutex
 
@@ -136,6 +145,8 @@ type Client struct {
 	channelsMu        sync.Mutex
 	cachedChannels    []LiveChannel
 	channelsFetchedAt time.Time
+	channelsFailedAt  time.Time
+	channelsLastErr   error
 
 	nowFunc func() time.Time
 }
@@ -158,6 +169,8 @@ func Default() *Client {
 func ResetForTesting(client *fasthttp.Client, endpoints Endpoints) {
 	defaultClient.httpMu.Lock()
 	defaultClient.httpClient = client
+	defaultClient.stdHTTPClient = nil
+	defaultClient.stdHTTPProxy = ""
 	defaultClient.httpMu.Unlock()
 
 	defaultClient.Endpoints = endpoints
@@ -181,6 +194,8 @@ func (c *Client) InvalidateCaches() {
 	c.channelsMu.Lock()
 	c.cachedChannels = nil
 	c.channelsFetchedAt = time.Time{}
+	c.channelsFailedAt = time.Time{}
+	c.channelsLastErr = nil
 	c.channelsMu.Unlock()
 }
 
@@ -279,6 +294,28 @@ func (c *Client) doRequest(method, targetURL string, body []byte, customHeaders 
 	return c.doRequestWithOptions(method, targetURL, body, baseHeaders, customHeaders, contentType, headers.Zee5AndroidUserAgent)
 }
 
+func (c *Client) getStdHTTPClient(proxyAddr string) (*http.Client, error) {
+	c.httpMu.Lock()
+	defer c.httpMu.Unlock()
+	if c.stdHTTPClient != nil && c.stdHTTPProxy == proxyAddr {
+		return c.stdHTTPClient, nil
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if proxyAddr != "" {
+		parsedProxy, err := url.Parse(proxyAddr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy URL: %w", err)
+		}
+		transport.Proxy = http.ProxyURL(parsedProxy)
+	}
+	c.stdHTTPClient = &http.Client{
+		Transport: transport,
+		Timeout:   zee5RequestTimeout,
+	}
+	c.stdHTTPProxy = proxyAddr
+	return c.stdHTTPClient, nil
+}
+
 func (c *Client) doRequestWithOptions(method, targetURL string, body []byte, baseHeaders, customHeaders map[string]string, contentType, userAgent string) (int, []byte, error) {
 	reqHeaders := make(map[string]string, len(baseHeaders)+len(customHeaders))
 	for k, v := range baseHeaders {
@@ -286,6 +323,44 @@ func (c *Client) doRequestWithOptions(method, targetURL string, body []byte, bas
 	}
 	for k, v := range customHeaders {
 		reqHeaders[k] = v
+	}
+
+	proxyAddr := strings.TrimSpace(config.Cfg.Proxy)
+	// Use standard library net/http so chunked responses with leading zeros
+	// (e.g., "00006000" from Zee5's gateway) do not fail fasthttp's 32-bit
+	// 7-digit hex chunk parser on armv7l/386 hosts.
+	if !strings.HasPrefix(proxyAddr, "socks5://") {
+		httpClient, err := c.getStdHTTPClient(proxyAddr)
+		if err != nil {
+			return 0, nil, err
+		}
+		var bodyReader io.Reader
+		if len(body) > 0 {
+			bodyReader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, targetURL, bodyReader)
+		if err != nil {
+			return 0, nil, err
+		}
+		for k, v := range reqHeaders {
+			req.Header.Set(k, v)
+		}
+		if userAgent != "" {
+			req.Header.Set(headers.UserAgent, userAgent)
+		}
+		if contentType != "" {
+			req.Header.Set(headers.ContentType, contentType)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		respBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return 0, nil, err
+		}
+		return resp.StatusCode, respBody, nil
 	}
 
 	resp, err := pkgUtils.MakeHTTPRequest(pkgUtils.HTTPRequestConfig{

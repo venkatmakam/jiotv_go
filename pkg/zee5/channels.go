@@ -72,17 +72,27 @@ var hdTitlePattern = regexp.MustCompile(`(?i)\bHD\b`)
 
 // GetChannels fetches, maps, and caches Zee5 live TV channels.
 func (c *Client) GetChannels() ([]LiveChannel, error) {
+	now := c.now()
 	c.channelsMu.Lock()
-	if len(c.cachedChannels) > 0 && time.Since(c.channelsFetchedAt) < channelsCacheTTL {
+	if len(c.cachedChannels) > 0 && now.Sub(c.channelsFetchedAt) < channelsCacheTTL {
 		out := make([]LiveChannel, len(c.cachedChannels))
 		copy(out, c.cachedChannels)
 		c.channelsMu.Unlock()
 		return out, nil
 	}
+	if c.channelsLastErr != nil && now.Sub(c.channelsFailedAt) < channelsRetryBackoff {
+		err := c.channelsLastErr
+		c.channelsMu.Unlock()
+		return nil, err
+	}
 	c.channelsMu.Unlock()
 
 	rawItems, err := c.fetchRawChannels(true)
 	if err != nil {
+		c.channelsMu.Lock()
+		c.channelsFailedAt = c.now()
+		c.channelsLastErr = err
+		c.channelsMu.Unlock()
 		return nil, err
 	}
 
@@ -97,7 +107,9 @@ func (c *Client) GetChannels() ([]LiveChannel, error) {
 	c.channelsMu.Lock()
 	c.cachedChannels = make([]LiveChannel, len(mapped))
 	copy(c.cachedChannels, mapped)
-	c.channelsFetchedAt = time.Now()
+	c.channelsFetchedAt = c.now()
+	c.channelsFailedAt = time.Time{}
+	c.channelsLastErr = nil
 	c.channelsMu.Unlock()
 
 	return mapped, nil

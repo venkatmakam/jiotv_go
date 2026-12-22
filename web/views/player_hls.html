@@ -294,7 +294,172 @@
       window.showPlayerErrorOverlay = showPlayerErrorOverlay;
       window.handleZee5ForbiddenError = handleZee5ForbiddenError;
 
+      function hasWebCryptoSupport() {
+        return (
+          typeof window !== "undefined" &&
+          Boolean(window.crypto && window.crypto.subtle)
+        );
+      }
+
+      function setupUnmuteButton(video) {
+        const unmuteBtn = document.getElementById("unmute-btn");
+        const updateUnmuteButton = () => {
+          if (!unmuteBtn) {
+            return;
+          }
+          if (video.muted) {
+            unmuteBtn.classList.remove("hidden");
+          } else {
+            unmuteBtn.classList.add("hidden");
+          }
+        };
+
+        if (unmuteBtn) {
+          unmuteBtn.addEventListener("click", () => {
+            video.muted = false;
+            video.volume = 0.8;
+            updateUnmuteButton();
+          });
+        }
+        video.addEventListener("volumechange", updateUnmuteButton);
+        updateUnmuteButton();
+      }
+
+      function tryAutoplay(video) {
+        return video.play().catch((autoplayErr) => {
+          if (!video.muted) {
+            console.warn("Autoplay blocked, retrying muted", autoplayErr);
+            video.muted = true;
+            return video.play().catch((retryErr) => {
+              console.warn("Muted autoplay retry failed", retryErr);
+            });
+          }
+        });
+      }
+
+      function handleHlsJsForbiddenError(data) {
+        if (!data || !data.response || Number(data.response.code) !== 403) {
+          return false;
+        }
+        const reqUrl = String((data.context && data.context.url) || data.url || "");
+        if (!reqUrl.includes("zee5") && !playUrl.includes("zee5")) {
+          return false;
+        }
+        let detail = "Zee5 subscription required to play this channel.";
+        const bodyText = decodeErrorBody(data.response.data || data.response.text);
+        if (bodyText) {
+          try {
+            const parsed = JSON.parse(bodyText);
+            if (parsed && parsed.message) {
+              detail = parsed.message;
+            }
+          } catch (err) {}
+        }
+        showPlayerErrorOverlay("Subscription required", detail);
+        return true;
+      }
+
+      function initHlsJsFallback(video) {
+        video.controls = true;
+        video.style.width = "100vw";
+        video.style.height = "100vh";
+        video.style.backgroundColor = "black";
+        video.muted = autoplayFallback;
+
+        const startPlayback = () => {
+          if (typeof window.Hls !== "undefined" && window.Hls.isSupported()) {
+            const hls = new window.Hls({
+              capLevelToPlayerSize: false,
+              startLevel: -1,
+              enableSoftwareAES: true,
+              manifestLoadingMaxRetry: isCatchup ? 2 : 4,
+              fragLoadingMaxRetry: isCatchup ? 2 : 4,
+            });
+            window.hls = hls;
+            hls.attachMedia(video);
+            hls.on(window.Hls.Events.MEDIA_ATTACHED, () => {
+              hls.loadSource(playUrl);
+            });
+            hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+              tryAutoplay(video);
+            });
+            hls.on(window.Hls.Events.ERROR, (event, data) => {
+              if (!data) {
+                return;
+              }
+              if (handleHlsJsForbiddenError(data)) {
+                hls.destroy();
+                return;
+              }
+              if (data.fatal) {
+                if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
+                  hls.startLoad();
+                } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+                  hls.recoverMediaError();
+                } else {
+                  console.error("Fatal HLS.js error", data);
+                  hls.destroy();
+                }
+              }
+            });
+          } else if (
+            video.canPlayType &&
+            video.canPlayType("application/vnd.apple.mpegurl")
+          ) {
+            video.src = playUrl;
+            tryAutoplay(video);
+          } else {
+            showPlayerErrorOverlay(
+              "Playback unavailable",
+              "This browser cannot decrypt AES-128 streams over plain HTTP. Open JioTV Go over HTTPS or use a supported browser."
+            );
+          }
+
+          setupUnmuteButton(video);
+        };
+
+        if (typeof window.Hls !== "undefined") {
+          startPlayback();
+          return;
+        }
+        const script = document.createElement("script");
+        script.src = "/static/external/hls.min.js";
+        script.async = true;
+        script.onload = startPlayback;
+        script.onerror = () => {
+          showPlayerErrorOverlay(
+            "Player load failed",
+            "Could not load HLS fallback player for insecure HTTP playback."
+          );
+        };
+        document.head.appendChild(script);
+      }
+
+      const useShakaPlayer = hasWebCryptoSupport();
+      if (!useShakaPlayer) {
+        // On plain HTTP LAN origins, window.crypto.subtle is unavailable, so
+        // Shaka Player cannot decrypt AES-128 HLS streams. Strip Shaka's
+        // auto-init attributes before shaka-ui-loaded runs and use hls.js
+        // (software AES-128 decryption) instead.
+        const fallbackVideo = document.getElementById("jiotv_go_player");
+        const fallbackContainer = document.querySelector(
+          "[data-shaka-player-container]"
+        );
+        if (fallbackVideo) {
+          fallbackVideo.removeAttribute("data-shaka-player");
+        }
+        if (fallbackContainer) {
+          fallbackContainer.removeAttribute("data-shaka-player-container");
+        }
+        if (fallbackVideo) {
+          initHlsJsFallback(fallbackVideo);
+        }
+      }
+
       document.addEventListener("shaka-ui-loaded", async () => {
+        if (!useShakaPlayer) {
+          return;
+        }
         const video = document.getElementById("jiotv_go_player");
         const ui = video && video["ui"];
         if (!video || !ui) {

@@ -4,9 +4,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -521,5 +523,112 @@ func TestZee5AndroidPlayback(t *testing.T) {
 	if gotAndroidReq.xAccessToken != androidJWT || gotAndroidReq.authHeader != "Bearer "+userJWT || gotAndroidReq.hasBodyAuth ||
 		gotAndroidReq.userAgent != headers.Zee5AndroidUserAgent || gotAndroidReq.originHeader != "" {
 		t.Fatalf("unexpected android auth/headers: %+v", gotAndroidReq)
+	}
+}
+
+func TestGetChannelsLeadingZeroChunkedResponse(t *testing.T) {
+	platformJWT := makeTestJWT(t, map[string]any{"exp": time.Now().Add(time.Hour).Unix()})
+	payload := `{"total":1,"page":1,"page_size":500,"items":[{"id":"0-9-chunktest","title":"Zee Chunked","languages":["hi"],"asset_subtype":"tvshow"}]}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/appconfig":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"platform_token": map[string]any{"token": platformJWT},
+			})
+		case "/v1/channel":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("server does not support hijacking")
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack failed: %v", err)
+				return
+			}
+			defer conn.Close()
+			// Mirror Zee5's gateway framing: 8-digit zero-padded hex chunk size
+			// ("0000XXXX"), which fails fasthttp's 7-char 32-bit hex parser on armv7l.
+			raw := fmt.Sprintf(
+				"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%08x\r\n%s\r\n0\r\n\r\n",
+				len(payload), payload,
+			)
+			_, _ = buf.WriteString(raw)
+			_ = buf.Flush()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	endpoints := DefaultEndpoints()
+	endpoints.LaunchAPIURL = srv.URL + "/appconfig"
+	endpoints.ChannelsAPIURL = srv.URL + "/v1/channel"
+	setupTestEnv(t, endpoints)
+
+	channels, err := GetChannels()
+	if err != nil {
+		t.Fatalf("GetChannels failed on leading-zero chunked response: %v", err)
+	}
+	if len(channels) != 1 || channels[0].ID != "zee5_0-9-chunktest" {
+		t.Fatalf("unexpected channels: %+v", channels)
+	}
+}
+
+func TestGetChannelsFailureBackoff(t *testing.T) {
+	platformJWT := makeTestJWT(t, map[string]any{"exp": time.Now().Add(time.Hour).Unix()})
+	var channelHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/appconfig":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"platform_token": map[string]any{"token": platformJWT},
+			})
+		case "/v1/channel":
+			channelHits.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("upstream error"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	endpoints := DefaultEndpoints()
+	endpoints.LaunchAPIURL = srv.URL + "/appconfig"
+	endpoints.ChannelsAPIURL = srv.URL + "/v1/channel"
+	setupTestEnv(t, endpoints)
+
+	current := time.Now()
+	defaultClient.nowFunc = func() time.Time { return current }
+
+	if _, err := GetChannels(); err == nil {
+		t.Fatalf("expected error on first GetChannels call")
+	}
+	if hits := channelHits.Load(); hits != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", hits)
+	}
+
+	// Second call within backoff must return cached error without hitting upstream again.
+	current = current.Add(30 * time.Second)
+	if _, err := GetChannels(); err == nil {
+		t.Fatalf("expected cached error during backoff")
+	}
+	if hits := channelHits.Load(); hits != 1 {
+		t.Fatalf("expected backoff to suppress upstream call, got %d hits", hits)
+	}
+
+	// After backoff expires, GetChannels should retry upstream.
+	current = current.Add(channelsRetryBackoff)
+	if _, err := GetChannels(); err == nil {
+		t.Fatalf("expected error after backoff retry")
+	}
+	if hits := channelHits.Load(); hits != 2 {
+		t.Fatalf("expected retry after backoff, got %d hits", hits)
 	}
 }
