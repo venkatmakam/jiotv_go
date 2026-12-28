@@ -9,6 +9,8 @@ import (
 	"math/big"
 
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,8 +19,14 @@ import (
 	"github.com/jiotv-go/jiotv_go/v3/internal/constants/urls"
 	"github.com/jiotv-go/jiotv_go/v3/pkg/scheduler"
 	"github.com/jiotv-go/jiotv_go/v3/pkg/utils"
+	"github.com/jiotv-go/jiotv_go/v3/pkg/zee5"
 	"github.com/schollz/progressbar/v3"
 	"github.com/valyala/fasthttp"
+)
+
+var (
+	fetchZee5ChannelsFunc = zee5.GetChannels
+	fetchZee5EPGFunc      = zee5.FetchChannelEPG
 )
 
 const (
@@ -98,11 +106,20 @@ func Init() {
 	go scheduler.Add(EPG_TASK_ID, time.Until(schedule_time), genepg)
 }
 
-// NewProgramme creates a new Programme with the given parameters.
+// NewProgramme creates a new Programme with a numeric JioTV channel ID.
 func NewProgramme(channelID int, start, stop, title, desc, category, iconSrc string) Programme {
-	iconURL := fmt.Sprintf("%s/%s", EPG_POSTER_URL, iconSrc)
+	return NewProgrammeForChannel(fmt.Sprint(channelID), start, stop, title, desc, category, iconSrc)
+}
+
+// NewProgrammeForChannel creates a new Programme with a string channel ID and
+// preserves absolute icon URLs (used by providers such as Zee5).
+func NewProgrammeForChannel(channelID, start, stop, title, desc, category, iconSrc string) Programme {
+	iconURL := iconSrc
+	if !strings.HasPrefix(iconURL, "http://") && !strings.HasPrefix(iconURL, "https://") {
+		iconURL = fmt.Sprintf("%s/%s", EPG_POSTER_URL, iconSrc)
+	}
 	return Programme{
-		Channel: fmt.Sprint(channelID),
+		Channel: channelID,
 		Start:   start,
 		Stop:    stop,
 		Title: Title{
@@ -123,6 +140,100 @@ func NewProgramme(channelID int, start, stop, title, desc, category, iconSrc str
 	}
 }
 
+func fetchZee5EPGEntries() ([]Channel, []Programme) {
+	zee5Channels, err := fetchZee5ChannelsFunc()
+	if err != nil {
+		utils.SafeLogf("Error fetching Zee5 channels for EPG: %v", err)
+		return nil, nil
+	}
+	if len(zee5Channels) == 0 {
+		return nil, nil
+	}
+
+	channels := make([]Channel, 0, len(zee5Channels))
+	for _, ch := range zee5Channels {
+		if strings.TrimSpace(ch.ID) == "" {
+			continue
+		}
+		channels = append(channels, Channel{
+			ID:      ch.ID,
+			Display: ch.Name,
+		})
+	}
+	if len(channels) == 0 {
+		return nil, nil
+	}
+
+	utils.SafeLogf("Fetching EPG for %d Zee5 channels", len(channels))
+	const numZee5Workers = 5
+	queue := make(chan Channel, len(channels))
+	var (
+		wg         sync.WaitGroup
+		mu         sync.Mutex
+		programmes []Programme
+	)
+
+	workers := numZee5Workers
+	if len(channels) < workers {
+		workers = len(channels)
+	}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ch := range queue {
+				var chProgrammes []Programme
+				for offset := 0; offset < 2; offset++ {
+					body, status, err := fetchZee5EPGFunc(ch.ID, offset)
+					if err != nil {
+						utils.SafeLogf("Error fetching Zee5 EPG for channel %s, offset %d: %v", ch.ID, offset, err)
+						continue
+					}
+					if status != fasthttp.StatusOK {
+						utils.SafeLogf("Error fetching Zee5 EPG for channel %s, offset %d: HTTP status %d", ch.ID, offset, status)
+						continue
+					}
+					var resp zee5.EPGResponse
+					if err := json.Unmarshal(body, &resp); err != nil {
+						utils.SafeLogf("Error unmarshaling Zee5 EPG response for channel %s, offset %d: %v", ch.ID, offset, err)
+						continue
+					}
+					for _, p := range resp.EPG {
+						if p.StartEpoch <= 0 || p.EndEpoch <= 0 {
+							continue
+						}
+						category := ""
+						if len(p.Keywords) > 0 {
+							category = p.Keywords[0]
+						}
+						chProgrammes = append(chProgrammes, NewProgrammeForChannel(
+							ch.ID,
+							formatTime(time.UnixMilli(p.StartEpoch)),
+							formatTime(time.UnixMilli(p.EndEpoch)),
+							p.Showname,
+							p.Description,
+							category,
+							p.EpisodePoster,
+						))
+					}
+				}
+				if len(chProgrammes) > 0 {
+					mu.Lock()
+					programmes = append(programmes, chProgrammes...)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+
+	for _, ch := range channels {
+		queue <- ch
+	}
+	close(queue)
+	wg.Wait()
+	return channels, programmes
+}
+
 // genXML generates XML EPG from JioTV API and returns it as a byte slice.
 func genXML() ([]byte, error) {
 	// Create a reusable fasthttp client with common headers
@@ -134,7 +245,7 @@ func genXML() ([]byte, error) {
 	var programmesMu sync.Mutex
 
 	// Define a worker function for fetching EPG data
-	fetchEPG := func(channel Channel, bar *progressbar.ProgressBar) {
+	fetchEPG := func(channel ChannelObject, bar *progressbar.ProgressBar) {
 		var channelProgrammes []Programme
 		req := fasthttp.AcquireRequest()
 		req.Header.SetUserAgent(headers.UserAgentOkHttp)
@@ -143,23 +254,23 @@ func genXML() ([]byte, error) {
 		resp := fasthttp.AcquireResponse()
 
 		for offset := 0; offset < 2; offset++ {
-			reqUrl := fmt.Sprintf(EPG_URL, offset, channel.ID)
+			reqUrl := fmt.Sprintf(EPG_URL, offset, channel.ChannelID)
 			req.SetRequestURI(reqUrl)
 
 			if err := client.Do(req, resp); err != nil {
 				// Handle error
-				utils.Log.Printf("Error fetching EPG for channel %d, offset %d: %v", channel.ID, offset, err)
+				utils.Log.Printf("Error fetching EPG for channel %d, offset %d: %v", channel.ChannelID, offset, err)
 				continue
 			}
 			if status := resp.StatusCode(); status != fasthttp.StatusOK {
-				utils.Log.Printf("Error fetching EPG for channel %d, offset %d: HTTP status %d", channel.ID, offset, status)
+				utils.Log.Printf("Error fetching EPG for channel %d, offset %d: HTTP status %d", channel.ChannelID, offset, status)
 				continue
 			}
 
 			var epgResponse EPGResponse
 			if err := json.Unmarshal(resp.Body(), &epgResponse); err != nil {
 				// Handle error
-				utils.Log.Printf("Error unmarshaling EPG response for channel %d, offset %d: %v", channel.ID, offset, err)
+				utils.Log.Printf("Error unmarshaling EPG response for channel %d, offset %d: %v", channel.ChannelID, offset, err)
 				// Print response body for debugging
 				utils.Log.Printf("Response body: %s", resp.Body())
 				continue
@@ -168,7 +279,7 @@ func genXML() ([]byte, error) {
 			for _, programme := range epgResponse.EPG {
 				startTime := formatTime(time.UnixMilli(programme.StartEpoch))
 				endTime := formatTime(time.UnixMilli(programme.EndEpoch))
-				channelProgrammes = append(channelProgrammes, NewProgramme(channel.ID, startTime, endTime, programme.Title, programme.Description, programme.ShowCategory, programme.Poster))
+				channelProgrammes = append(channelProgrammes, NewProgramme(channel.ChannelID, startTime, endTime, programme.Title, programme.Description, programme.ShowCategory, programme.Poster))
 			}
 		}
 		programmesMu.Lock()
@@ -196,18 +307,18 @@ func genXML() ([]byte, error) {
 
 	for _, channel := range channelsResponse.Channels {
 		channels = append(channels, Channel{
-			ID:      channel.ChannelID,
+			ID:      strconv.Itoa(channel.ChannelID),
 			Display: channel.ChannelName,
 		})
 	}
 	utils.Log.Println("Fetched", len(channels), "channels")
 	// Use a worker pool to fetch EPG data concurrently
 	const numWorkers = 20 // Adjust the number of workers based on your needs
-	channelQueue := make(chan Channel, len(channels))
+	channelQueue := make(chan ChannelObject, len(channelsResponse.Channels))
 	var wg sync.WaitGroup
 
 	// Create a progress bar
-	totalChannels := len(channels) // Replace with the actual number of channels
+	totalChannels := len(channelsResponse.Channels) // Replace with the actual number of channels
 	bar := progressbar.Default(int64(totalChannels))
 
 	utils.Log.Println("Fetching EPG for channels")
@@ -221,11 +332,18 @@ func genXML() ([]byte, error) {
 		}()
 	}
 	// Queue channels for processing
-	for _, channel := range channels {
+	for _, channel := range channelsResponse.Channels {
 		channelQueue <- channel
 	}
 	close(channelQueue)
 	wg.Wait()
+
+	zee5Channels, zee5Programmes := fetchZee5EPGEntries()
+	if len(zee5Channels) > 0 {
+		channels = append(channels, zee5Channels...)
+		programmes = append(programmes, zee5Programmes...)
+	}
+
 	if len(programmes) == 0 {
 		return nil, fmt.Errorf("no EPG programmes were fetched")
 	}

@@ -3,6 +3,8 @@ package epg
 import (
 	"testing"
 	"time"
+
+	"github.com/jiotv-go/jiotv_go/v3/pkg/zee5"
 )
 
 func TestInit(t *testing.T) {
@@ -269,5 +271,58 @@ func TestEpochString_String(t *testing.T) {
 				t.Errorf("EpochString.String() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestNewProgrammeForChannelAbsoluteIcon(t *testing.T) {
+	got := NewProgrammeForChannel(
+		"zee5_0-9-zeetvhd",
+		"20261228000000 +0530",
+		"20261228010000 +0530",
+		"Sample Show",
+		"Sample Description",
+		"Entertainment",
+		"https://akamaividz2.zee5.com/image/sample.jpg",
+	)
+	if got.Channel != "zee5_0-9-zeetvhd" {
+		t.Fatalf("Channel = %q, want %q", got.Channel, "zee5_0-9-zeetvhd")
+	}
+	if got.Icon.Src != "https://akamaividz2.zee5.com/image/sample.jpg" {
+		t.Fatalf("Icon.Src = %q, want absolute Zee5 URL", got.Icon.Src)
+	}
+}
+
+func TestFetchZee5EPGEntries(t *testing.T) {
+	prevChannels := fetchZee5ChannelsFunc
+	prevEPG := fetchZee5EPGFunc
+	t.Cleanup(func() {
+		fetchZee5ChannelsFunc = prevChannels
+		fetchZee5EPGFunc = prevEPG
+	})
+
+	fetchZee5ChannelsFunc = func() ([]zee5.LiveChannel, error) {
+		return []zee5.LiveChannel{
+			{ID: "zee5_0-9-zeetvhd", Name: "Zee TV HD"},
+		}, nil
+	}
+	fetchZee5EPGFunc = func(channelID string, offset int) ([]byte, int, error) {
+		if offset == 0 {
+			return []byte(`{"epg":[{"startEpoch":1798396200000,"endEpoch":1798399800000,"showname":"Show One","description":"Desc One","episodePoster":"https://akamaividz2.zee5.com/one.jpg","keywords":["Entertainment"]}]}`), 200, nil
+		}
+		return []byte(`{"epg":[]}`), 200, nil
+	}
+
+	channels, programmes := fetchZee5EPGEntries()
+	if len(channels) != 1 || channels[0].ID != "zee5_0-9-zeetvhd" {
+		t.Fatalf("unexpected Zee5 channels: %+v", channels)
+	}
+	if len(programmes) != 1 {
+		t.Fatalf("expected 1 programme, got %d", len(programmes))
+	}
+	if programmes[0].Channel != "zee5_0-9-zeetvhd" || programmes[0].Title.Value != "Show One" || programmes[0].Category.Value != "Entertainment" {
+		t.Fatalf("unexpected programme: %+v", programmes[0])
+	}
+	if programmes[0].Icon.Src != "https://akamaividz2.zee5.com/one.jpg" {
+		t.Fatalf("unexpected icon URL: %q", programmes[0].Icon.Src)
 	}
 }
