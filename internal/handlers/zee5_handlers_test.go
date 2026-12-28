@@ -418,8 +418,11 @@ func TestPlayerHLSTemplateUsesShaka(t *testing.T) {
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	body := string(bodyBytes)
 
-	if !strings.Contains(body, "/static/external/shaka-player.ui.js") || strings.Contains(body, "flowplayer") || strings.Contains(body, "hls.min.js") {
-		t.Fatalf("expected player_hls to use Shaka UI without Flowplayer/hls.js:\n%s", body)
+	if !strings.Contains(body, "/static/external/shaka-player.ui.js") || strings.Contains(body, "flowplayer") {
+		t.Fatalf("expected player_hls to use Shaka UI without Flowplayer:\n%s", body)
+	}
+	if !strings.Contains(body, "/static/external/hls.min.js") || !strings.Contains(body, "enableSoftwareAES: true") || !strings.Contains(body, "hasWebCryptoSupport()") {
+		t.Fatalf("expected player_hls to include hls.js software AES-128 fallback when Web Crypto is unavailable:\n%s", body)
 	}
 	if !strings.Contains(body, "const isCatchup = true;") || !strings.Contains(body, "const autoplayFallback = true;") {
 		t.Fatalf("expected isCatchup and autoplayFallback template flags in player_hls:\n%s", body)
