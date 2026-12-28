@@ -25,8 +25,8 @@ import (
 )
 
 var (
-	fetchZee5ChannelsFunc = zee5.GetChannels
-	fetchZee5EPGFunc      = zee5.FetchChannelEPG
+	fetchZee5ChannelsFunc    = zee5.GetChannels
+	fetchZee5ChannelsEPGFunc = zee5.FetchChannelsEPG
 )
 
 const (
@@ -151,6 +151,7 @@ func fetchZee5EPGEntries() ([]Channel, []Programme) {
 	}
 
 	channels := make([]Channel, 0, len(zee5Channels))
+	channelIDs := make([]string, 0, len(zee5Channels))
 	for _, ch := range zee5Channels {
 		if strings.TrimSpace(ch.ID) == "" {
 			continue
@@ -159,78 +160,52 @@ func fetchZee5EPGEntries() ([]Channel, []Programme) {
 			ID:      ch.ID,
 			Display: ch.Name,
 		})
+		channelIDs = append(channelIDs, ch.ID)
 	}
 	if len(channels) == 0 {
 		return nil, nil
 	}
 
-	utils.SafeLogf("Fetching EPG for %d Zee5 channels", len(channels))
-	const numZee5Workers = 5
-	queue := make(chan Channel, len(channels))
-	var (
-		wg         sync.WaitGroup
-		mu         sync.Mutex
-		programmes []Programme
-	)
-
-	workers := numZee5Workers
-	if len(channels) < workers {
-		workers = len(channels)
-	}
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for ch := range queue {
-				var chProgrammes []Programme
-				for offset := 0; offset < 2; offset++ {
-					body, status, err := fetchZee5EPGFunc(ch.ID, offset)
-					if err != nil {
-						utils.SafeLogf("Error fetching Zee5 EPG for channel %s, offset %d: %v", ch.ID, offset, err)
-						continue
-					}
-					if status != fasthttp.StatusOK {
-						utils.SafeLogf("Error fetching Zee5 EPG for channel %s, offset %d: HTTP status %d", ch.ID, offset, status)
-						continue
-					}
-					var resp zee5.EPGResponse
-					if err := json.Unmarshal(body, &resp); err != nil {
-						utils.SafeLogf("Error unmarshaling Zee5 EPG response for channel %s, offset %d: %v", ch.ID, offset, err)
-						continue
-					}
-					for _, p := range resp.EPG {
-						if p.StartEpoch <= 0 || p.EndEpoch <= 0 {
-							continue
-						}
-						category := ""
-						if len(p.Keywords) > 0 {
-							category = p.Keywords[0]
-						}
-						chProgrammes = append(chProgrammes, NewProgrammeForChannel(
-							ch.ID,
-							formatTime(time.UnixMilli(p.StartEpoch)),
-							formatTime(time.UnixMilli(p.EndEpoch)),
-							p.Showname,
-							p.Description,
-							category,
-							p.EpisodePoster,
-						))
-					}
+	// Batch Zee5 EPG requests sequentially (15 channels x 2 days per call) to
+	// stay well under Akamai's 403 rate limit on gwapi.zee5.com/v1/epg.
+	const zee5BatchSize = 15
+	utils.SafeLogf("Fetching EPG for %d Zee5 channels in batches of %d", len(channels), zee5BatchSize)
+	var programmes []Programme
+	for start := 0; start < len(channelIDs); start += zee5BatchSize {
+		if start > 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
+		end := start + zee5BatchSize
+		if end > len(channelIDs) {
+			end = len(channelIDs)
+		}
+		batchIDs := channelIDs[start:end]
+		byChannel, status, err := fetchZee5ChannelsEPGFunc(batchIDs, 0, 1)
+		if err != nil {
+			utils.SafeLogf("Error fetching Zee5 EPG batch [%d:%d] (status %d): %v", start, end, status, err)
+			continue
+		}
+		for _, chID := range batchIDs {
+			for _, p := range byChannel[chID] {
+				if p.StartEpoch <= 0 || p.EndEpoch <= 0 {
+					continue
 				}
-				if len(chProgrammes) > 0 {
-					mu.Lock()
-					programmes = append(programmes, chProgrammes...)
-					mu.Unlock()
+				category := ""
+				if len(p.Keywords) > 0 {
+					category = p.Keywords[0]
 				}
+				programmes = append(programmes, NewProgrammeForChannel(
+					chID,
+					formatTime(time.UnixMilli(p.StartEpoch)),
+					formatTime(time.UnixMilli(p.EndEpoch)),
+					p.Showname,
+					p.Description,
+					category,
+					p.EpisodePoster,
+				))
 			}
-		}()
+		}
 	}
-
-	for _, ch := range channels {
-		queue <- ch
-	}
-	close(queue)
-	wg.Wait()
 	return channels, programmes
 }
 

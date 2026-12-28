@@ -51,10 +51,71 @@ func (c *Client) FetchChannelEPG(channelID string, offset int) ([]byte, int, err
 		return nil, fasthttp.StatusBadRequest, fmt.Errorf("channel ID cannot be empty")
 	}
 
+	programmesByID, status, body, err := c.fetchEPGBatch([]string{rawID}, offset, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	if status != fasthttp.StatusOK {
+		return body, status, nil
+	}
+
+	programmes := programmesByID[rawID]
+	if programmes == nil {
+		programmes = make([]EPGProgramme, 0)
+	}
+	out := EPGResponse{
+		ServerDate: time.Now().Format(time.RFC3339),
+		EPG:        programmes,
+	}
+
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return nil, fasthttp.StatusInternalServerError, fmt.Errorf("failed to marshal zee5 EPG response: %w", err)
+	}
+	return encoded, fasthttp.StatusOK, nil
+}
+
+// FetchChannelsEPG fetches Zee5 EPG schedules for multiple channels in a single
+// API call (supporting day offsets startOffset..endOffset inclusive), keyed by
+// prefixed channel ID (e.g. "zee5_0-9-zeetelugu").
+func (c *Client) FetchChannelsEPG(channelIDs []string, startOffset, endOffset int) (map[string][]EPGProgramme, int, error) {
+	rawIDs := make([]string, 0, len(channelIDs))
+	seen := make(map[string]struct{}, len(channelIDs))
+	for _, id := range channelIDs {
+		rawID := strings.TrimSpace(RawChannelID(id))
+		if rawID == "" {
+			continue
+		}
+		if _, exists := seen[rawID]; exists {
+			continue
+		}
+		seen[rawID] = struct{}{}
+		rawIDs = append(rawIDs, rawID)
+	}
+	if len(rawIDs) == 0 {
+		return map[string][]EPGProgramme{}, fasthttp.StatusOK, nil
+	}
+
+	byRawID, status, _, err := c.fetchEPGBatch(rawIDs, startOffset, endOffset)
+	if err != nil {
+		return nil, 0, err
+	}
+	if status != fasthttp.StatusOK {
+		return nil, status, fmt.Errorf("zee5 EPG batch request returned HTTP status %d", status)
+	}
+
+	result := make(map[string][]EPGProgramme, len(byRawID))
+	for rawID, progs := range byRawID {
+		result[ChannelID(rawID)] = progs
+	}
+	return result, fasthttp.StatusOK, nil
+}
+
+func (c *Client) fetchEPGBatch(rawIDs []string, startOffset, endOffset int) (map[string][]EPGProgramme, int, []byte, error) {
 	query := url.Values{}
-	query.Set("channels", rawID)
-	query.Set("start", strconv.Itoa(offset))
-	query.Set("end", strconv.Itoa(offset))
+	query.Set("channels", strings.Join(rawIDs, ","))
+	query.Set("start", strconv.Itoa(startOffset))
+	query.Set("end", strconv.Itoa(endOffset))
 	query.Set("page_size", "500")
 	query.Set("country", "IN")
 	query.Set("translation", "en")
@@ -68,15 +129,15 @@ func (c *Client) FetchChannelEPG(channelID string, offset int) ([]byte, int, err
 
 	status, body, err := c.doRequest(fasthttp.MethodGet, targetURL, nil, nil, "")
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to fetch zee5 EPG: %w", err)
+		return nil, 0, nil, fmt.Errorf("failed to fetch zee5 EPG: %w", err)
 	}
 	if status != fasthttp.StatusOK {
-		return body, status, nil
+		return nil, status, body, nil
 	}
 
 	var parsed rawEPGResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fasthttp.StatusInternalServerError, fmt.Errorf("failed to decode zee5 EPG response: %w", err)
+		return nil, fasthttp.StatusInternalServerError, nil, fmt.Errorf("failed to decode zee5 EPG response: %w", err)
 	}
 
 	baseImageURL := c.Endpoints.ImageBaseURL
@@ -87,12 +148,9 @@ func (c *Client) FetchChannelEPG(channelID string, offset int) ([]byte, int, err
 		baseImageURL += "/"
 	}
 
-	out := EPGResponse{
-		ServerDate: time.Now().Format(time.RFC3339),
-		EPG:        make([]EPGProgramme, 0),
-	}
-
+	result := make(map[string][]EPGProgramme, len(parsed.Items))
 	for _, channelBlock := range parsed.Items {
+		progs := make([]EPGProgramme, 0, len(channelBlock.Items))
 		for _, prog := range channelBlock.Items {
 			startTime, startErr := parseZee5EPGTime(prog.StartTime)
 			endTime, endErr := parseZee5EPGTime(prog.EndTime)
@@ -103,7 +161,7 @@ func (c *Client) FetchChannelEPG(channelID string, offset int) ([]byte, int, err
 			poster := resolveEPGPoster(prog.ID, prog.ListImage, prog.Image, baseImageURL)
 			keywords := parseEPGKeywords(prog.Genres)
 
-			out.EPG = append(out.EPG, EPGProgramme{
+			progs = append(progs, EPGProgramme{
 				StartEpoch:    startTime.UnixMilli(),
 				EndEpoch:      endTime.UnixMilli(),
 				Showname:      prog.Title,
@@ -112,13 +170,11 @@ func (c *Client) FetchChannelEPG(channelID string, offset int) ([]byte, int, err
 				Keywords:      keywords,
 			})
 		}
+		if len(progs) > 0 {
+			result[strings.TrimSpace(channelBlock.ID)] = append(result[strings.TrimSpace(channelBlock.ID)], progs...)
+		}
 	}
-
-	encoded, err := json.Marshal(out)
-	if err != nil {
-		return nil, fasthttp.StatusInternalServerError, fmt.Errorf("failed to marshal zee5 EPG response: %w", err)
-	}
-	return encoded, fasthttp.StatusOK, nil
+	return result, fasthttp.StatusOK, nil, nil
 }
 
 func resolveEPGPoster(progID, listImage string, rawImage json.RawMessage, baseImageURL string) string {
@@ -188,6 +244,11 @@ func parseEPGKeywords(rawGenres json.RawMessage) []string {
 // FetchChannelEPG queries Zee5's live TV schedule API using the shared default client.
 func FetchChannelEPG(channelID string, offset int) ([]byte, int, error) {
 	return defaultClient.FetchChannelEPG(channelID, offset)
+}
+
+// FetchChannelsEPG queries Zee5's live TV schedule API in batch using the shared default client.
+func FetchChannelsEPG(channelIDs []string, startOffset, endOffset int) (map[string][]EPGProgramme, int, error) {
+	return defaultClient.FetchChannelsEPG(channelIDs, startOffset, endOffset)
 }
 
 func parseZee5EPGTime(raw string) (time.Time, error) {

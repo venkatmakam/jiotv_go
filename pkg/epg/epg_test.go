@@ -294,32 +294,52 @@ func TestNewProgrammeForChannelAbsoluteIcon(t *testing.T) {
 
 func TestFetchZee5EPGEntries(t *testing.T) {
 	prevChannels := fetchZee5ChannelsFunc
-	prevEPG := fetchZee5EPGFunc
+	prevEPG := fetchZee5ChannelsEPGFunc
 	t.Cleanup(func() {
 		fetchZee5ChannelsFunc = prevChannels
-		fetchZee5EPGFunc = prevEPG
+		fetchZee5ChannelsEPGFunc = prevEPG
 	})
 
 	fetchZee5ChannelsFunc = func() ([]zee5.LiveChannel, error) {
 		return []zee5.LiveChannel{
+			{ID: "zee5_0-9-zeetelugu", Name: "Zee Telugu HD"},
 			{ID: "zee5_0-9-zeetvhd", Name: "Zee TV HD"},
 		}, nil
 	}
-	fetchZee5EPGFunc = func(channelID string, offset int) ([]byte, int, error) {
-		if offset == 0 {
-			return []byte(`{"epg":[{"startEpoch":1798396200000,"endEpoch":1798399800000,"showname":"Show One","description":"Desc One","episodePoster":"https://akamaividz2.zee5.com/one.jpg","keywords":["Entertainment"]}]}`), 200, nil
+	batchCalls := 0
+	fetchZee5ChannelsEPGFunc = func(channelIDs []string, startOffset, endOffset int) (map[string][]zee5.EPGProgramme, int, error) {
+		batchCalls++
+		if startOffset != 0 || endOffset != 1 {
+			t.Fatalf("unexpected offsets: %d..%d", startOffset, endOffset)
 		}
-		return []byte(`{"epg":[]}`), 200, nil
+		if len(channelIDs) != 2 {
+			t.Fatalf("expected 2 batched channel IDs, got %d: %v", len(channelIDs), channelIDs)
+		}
+		return map[string][]zee5.EPGProgramme{
+			"zee5_0-9-zeetelugu": {
+				{
+					StartEpoch:    1798396200000,
+					EndEpoch:      1798399800000,
+					Showname:      "Show One",
+					Description:   "Desc One",
+					EpisodePoster: "https://akamaividz2.zee5.com/one.jpg",
+					Keywords:      []string{"Entertainment"},
+				},
+			},
+		}, 200, nil
 	}
 
 	channels, programmes := fetchZee5EPGEntries()
-	if len(channels) != 1 || channels[0].ID != "zee5_0-9-zeetvhd" {
+	if batchCalls != 1 {
+		t.Fatalf("expected 1 batched EPG call, got %d", batchCalls)
+	}
+	if len(channels) != 2 || channels[0].ID != "zee5_0-9-zeetelugu" {
 		t.Fatalf("unexpected Zee5 channels: %+v", channels)
 	}
 	if len(programmes) != 1 {
 		t.Fatalf("expected 1 programme, got %d", len(programmes))
 	}
-	if programmes[0].Channel != "zee5_0-9-zeetvhd" || programmes[0].Title.Value != "Show One" || programmes[0].Category.Value != "Entertainment" {
+	if programmes[0].Channel != "zee5_0-9-zeetelugu" || programmes[0].Title.Value != "Show One" || programmes[0].Category.Value != "Entertainment" {
 		t.Fatalf("unexpected programme: %+v", programmes[0])
 	}
 	if programmes[0].Icon.Src != "https://akamaividz2.zee5.com/one.jpg" {
